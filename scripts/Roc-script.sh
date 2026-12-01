@@ -135,6 +135,65 @@ printf 'Repository\tBranch\tCommit\n' > "$THIRD_PARTY_SOURCES_FILE"
 # 修改默认IP & 固件名称 & 编译署名和时间
 sed -i 's/192.168.1.1/192.168.2.1/g' package/base-files/files/bin/config_generate
 sed -i "s/hostname='.*'/hostname='Roc'/g" package/base-files/files/bin/config_generate
+
+# ===== AX5-TUNE-BEGIN (generated 2026-12-02) =====
+# IPQ6000 / 130MB RAM tuning. Rationale + evidence: AX5-BUILD-INPUT.md.
+ax5_cg="package/base-files/files/bin/config_generate"
+
+# 1) PPPoE keepalive default "5 1" = 5s tolerance -> drops every few minutes.
+#    ppp.sh only reads `keepalive`; option lcp_echo_* is never read in this tree.
+grep -Fq "set network.\$1.password='password'" "$ax5_cg" || { echo "Error: pppoe anchor missing in $ax5_cg" >&2; exit 1; }
+sed -i "/set network\.\$1\.password='password'/a\\\t\t\t\tset network.\$1.keepalive='3 10'" "$ax5_cg"
+grep -Fq "keepalive='3 10'" "$ax5_cg" || { echo "Error: keepalive injection failed (sed silent failure)" >&2; exit 1; }
+
+# 2) sysctl: min_free_kbytes 16384->8192 and conntrack udp_timeout 30->10.
+#    /etc/init.d/sysctl apply_defaults() writes 16384 when MemTotal>64MB, but it runs
+#    BEFORE sourcing /etc/sysctl.conf (L39-43), so our values win.
+ax5_sysctl="package/base-files/files/etc/sysctl.conf"
+mkdir -p "$(dirname "$ax5_sysctl")"
+touch "$ax5_sysctl"
+sed -i '/^vm\.min_free_kbytes=/d; /^net\.netfilter\.nf_conntrack_udp_timeout=/d' "$ax5_sysctl"
+printf 'vm.min_free_kbytes=8192\nnet.netfilter.nf_conntrack_udp_timeout=10\n' >> "$ax5_sysctl"
+grep -q '^vm\.min_free_kbytes=8192$' "$ax5_sysctl" || { echo "Error: min_free_kbytes injection failed" >&2; exit 1; }
+grep -q '^net\.netfilter\.nf_conntrack_udp_timeout=10$' "$ax5_sysctl" || { echo "Error: conntrack injection failed" >&2; exit 1; }
+
+# 3) zram 63->96MB. This is a uci value (system.@system[0].zram_size_mb), NOT a .config
+#    symbol - zram-swap/files/zram.init L17 reads it from uci. zram is compressed memory
+#    and does not preallocate, so raising the cap costs no RAM.
+ax5_ucidef="package/base-files/files/etc/uci-defaults"
+mkdir -p "$ax5_ucidef"
+cat > "$ax5_ucidef/99-ax5-memory" <<'AX5MEM'
+#!/bin/sh
+uci -q set system.@system[0].zram_size_mb='96'
+uci -q set system.@system[0].zram_comp_algo='lzo-rle'
+uci -q commit system
+exit 0
+AX5MEM
+chmod 0755 "$ax5_ucidef/99-ax5-memory"
+
+# 4) Mount the mtd19 "overlay" partition's data volume on /mnt/data (+24.4MB usable).
+#    Attach+mount only - never ubiformat/ubimkvol, that would destroy the OEM config backup.
+if [ -f "$WORKSPACE/patches/mount-data" ]; then
+  mkdir -p package/base-files/files/etc/init.d
+  cp "$WORKSPACE/patches/mount-data" package/base-files/files/etc/init.d/mount-data
+  chmod 0755 package/base-files/files/etc/init.d/mount-data
+else
+  echo "WARN: patches/mount-data missing, skipping data disk" >&2
+fi
+
+# 5) Stop autoloading 19 unused kmod (fs/nls/crypto/lib/usb).
+#    Clearing AUTOLOAD in the KernelPackage makes the package emit no /etc/modules.d
+#    entry, so the module is never loaded at boot; request_module still modprobes on
+#    demand. We do NOT use CONFIG_PACKAGE_kmod-*=n: that breaks hard deps
+#    (kmod-fs-btrfs<-btrfs-progs, kmod-fs-ntfs3<-luci-app-diskman).
+if [ -f "$WORKSPACE/patches/ax5-disable-kmod-autoload.sh" ]; then
+  cp "$WORKSPACE/patches/ax5-disable-kmod-autoload.sh" ./ax5-disable-kmod-autoload.sh
+  chmod +x ./ax5-disable-kmod-autoload.sh
+  ./ax5-disable-kmod-autoload.sh || { echo "Error: kmod autoload disable failed" >&2; exit 1; }
+else
+  echo "WARN: patches/ax5-disable-kmod-autoload.sh missing, skipping kmod RAM opt" >&2
+fi
+# ===== AX5-TUNE-END =====
 luci_system_js="feeds/luci/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js"
 firmware_version_anchor="_('Firmware Version'), (L.isObject(boardinfo.release) ? boardinfo.release.description + ' / ' : '') + (luciversion || ''),"
 grep -Fq "$firmware_version_anchor" "$luci_system_js" || { echo "Error: LuCI firmware version anchor was not found in $luci_system_js" >&2; exit 1; }

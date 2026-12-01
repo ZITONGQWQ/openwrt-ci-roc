@@ -1,0 +1,62 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/mount-data
+# 挂载小米原厂 "overlay" 分区（mtd19）里的 data 卷到 /mnt/data。
+#
+# 背景（2026-12-02 AX5 实测）：
+#   mtd19 名 "overlay"，36.6MB，内含 ubi1:data 卷（32.5MB，实际可用 24.4MB），
+#   装的是小米原厂「恢复出厂时还原配置」备份：etc/ etc_bak/ userdisk/ usr/。
+#   刷 OpenWrt 后原厂读不到，等于冻结在 NAND 上吃灰。
+#   /lib/preinit/09_mount_factory_data 只服务 5 个 TP-Link 型号，AX5 不在 case 里，
+#   所以这块从来没被挂载过。不要改那个脚本，单独加这个 init.d。
+#
+# 安全边界：
+#   - 只 attach + mount，绝不 ubiformat / ubimkvol（那会不可逆抹掉原厂备份）
+#   - 任何一步失败只写 logger，return 0，绝不影响启动
+#   - 不写死 mtd 编号，也不写死 UBI 设备号（都动态探测）
+
+START=15
+
+start() {
+    local mtd_num dev
+
+    # 精确锚定行尾的分区名，避免 rootfs_overlay / overlayfs_meta 之类子串误匹配
+    mtd_num=$(awk -F'"' '/"[^"]*overlay"$/{sub(/^mtd/,"",$1); sub(/:.*/,"",$1); print $1; exit}' /proc/mtd)
+    if [ -z "$mtd_num" ]; then
+        logger -t mount-data "no overlay partition found"
+        return 0
+    fi
+
+    # 先看已 attach 的设备里有没有 data 卷（可复用），否则分配下一个空闲号
+    dev=""
+    for d in /sys/class/ubi/ubi*; do
+        [ -e "$d" ] || continue
+        n=${d##*/ubi}
+        [ -r "$d/ubi${n}_0/name" ] || continue
+        if [ "$(cat "$d/ubi${n}_0/name" 2>/dev/null)" = "data" ]; then
+            dev=$n
+            break
+        fi
+    done
+
+    if [ -z "$dev" ]; then
+        dev=$(ls -d /sys/class/ubi/ubi* 2>/dev/null | wc -l)
+        if ! ubiattach -m "$mtd_num" -d "$dev" 2>/dev/null; then
+            logger -t mount-data "ubiattach mtd$mtd_num -> ubi$dev failed"
+            return 0
+        fi
+    fi
+
+    mkdir -p /mnt/data
+    if mount -t ubifs -o noatime "ubi${dev}:data" /mnt/data 2>/dev/null; then
+        logger -t mount-data "mounted ubi${dev}:data (mtd$mtd_num) on /mnt/data"
+    else
+        logger -t mount-data "mount ubi${dev}:data failed"
+    fi
+}
+
+stop() {
+    umount /mnt/data 2>/dev/null
+}
+
+# 不定义 boot() —— rc.common 的 start 已由 enable 建立的 rc.d 符号链接调用。
+# 不写死 ubidetach -d 1 —— 设备号是动态的，写死会 detach 错设备。
