@@ -198,10 +198,10 @@ fi
 #    already in the image. This installs the first-boot config seeder so LuCI
 #    shows a prefilled queue (enabled=0 by default; toggle it in LuCI).
 if [ -f "$WORKSPACE/patches/sqm-ax5-setup" ]; then
-  mkdir -p "$ax5_initd"
-  cp "$WORKSPACE/patches/sqm-ax5-setup" "$ax5_initd/sqm-ax5-setup"
-  chmod 0755 "$ax5_initd/sqm-ax5-setup"
-  grep -Fq "sqm-ax5-setup" "$ax5_initd/sqm-ax5-setup" || {
+  mkdir -p package/base-files/files/etc/init.d
+  cp "$WORKSPACE/patches/sqm-ax5-setup" package/base-files/files/etc/init.d/sqm-ax5-setup
+  chmod 0755 package/base-files/files/etc/init.d/sqm-ax5-setup
+  grep -Fq "sqm-ax5-setup" package/base-files/files/etc/init.d/sqm-ax5-setup || {
     echo "Error: sqm-ax5-setup copy failed" >&2; exit 1; }
 else
   echo "WARN: patches/sqm-ax5-setup missing, skipping SQM seed" >&2
