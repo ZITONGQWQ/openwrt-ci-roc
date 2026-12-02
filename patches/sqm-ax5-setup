@@ -1,0 +1,51 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/sqm-ax5-setup
+# Seed an SQM queue on first boot. Shapes the WAN only; LAN iperf3 is unaffected.
+#
+# Design notes:
+#   - interface points at pppoe-wan (PPPoE logical iface); SQM attaches to its ifb
+#   - LAN forwarding (br-lan <-> router itself) never traverses pppoe-wan,
+#     so the gigabit LAN iperf3 result stays unshaped
+#   - enabled=0 by default; switch it on in LuCI or flip it here
+#   - line is ~400 Mbps measured, so 95% = 380 for both directions
+#
+# Requires: sqm-scripts, sqm-scripts-nss, luci-app-sqm, tc-tiny
+#           kmod-qca-nss-drv-qdisc, kmod-qca-nss-drv-igs, kmod-ifb, kmod-nss-ifb
+# All of the above are present in this firmware's manifest.
+
+START=95
+
+start() {
+    local cnt wanif proto
+    cnt=$(uci -q show sqm 2>/dev/null | grep -c "=queue")
+    if [ "$cnt" -gt 0 ]; then
+        logger -t sqm-ax5-setup "sqm queue already exists ($cnt), skip"
+        return 0
+    fi
+
+    wanif="pppoe-wan"
+    proto=$(uci -q get network.wan.proto)
+    [ "$proto" = "pppoe" ] || wanif="wan"
+
+    logger -t sqm-ax5-setup "creating sqm queue on $wanif"
+
+    uci -q batch <<'SQMEOF'
+set sqm.@queue[0]=queue
+set sqm.@queue[0].enabled='0'
+set sqm.@queue[0].download='380'
+set sqm.@queue[0].upload='380'
+set sqm.@queue[0].qdisc='fq_codel'
+set sqm.@queue[0].script='nss-zk.qos'
+set sqm.@queue[0].linklayer='ethernet'
+set sqm.@queue[0].overhead='0'
+set sqm.@queue[0].debug_logging='0'
+set sqm.@queue[0].verbosity='5'
+commit sqm
+SQMEOF
+
+    uci -q set sqm.@queue[0].interface="$wanif"
+    uci -q commit sqm
+    logger -t sqm-ax5-setup "done: $wanif 380/380 nss-zk.qos enabled=0"
+}
+
+# No boot() override: rc.common's start is invoked via the rc.d symlink.
