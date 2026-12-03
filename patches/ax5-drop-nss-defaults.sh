@@ -1,58 +1,101 @@
 #!/bin/bash
 # ax5-drop-nss-defaults.sh
 #
-# Removes the NSS/ath11k defaults from the ipq60xx target so the NSS
-# acceleration engine is genuinely absent from the image.
+# Removes the NSS acceleration engine and ath11k from the qualcommax
+# DEFAULT_PACKAGES, while keeping the ethernet port driver.
 #
-# Why editing the config file is not enough:
-#   target/linux/qualcommax/ipq60xx/target.mk contains
-#       DEFAULT_PACKAGES += ath11k-firmware-ipq6018 nss-firmware-ipq60xx kmod-qca-nss-crypto
-#   These become CONFIG_DEFAULT_<pkg>=y plus CONFIG_MODULE_DEFAULT_<pkg>=y in
-#   the generated .config, and DEFAULT_PACKAGES has higher priority than a
-#   user's "# CONFIG_PACKAGE_x is not set". So dropping nss-firmware-ipq60xx
-#   from the package list alone leaves the whole chain in place:
-#       ath11k present -> CONFIG_ATH11K_NSS_SUPPORT=y (Kconfig default)
-#       -> CONFIG_PACKAGE_MAC80211_NSS_SUPPORT=y
-#       -> DEPENDS kmod-qca-nss-drv -> 20 x kmod-qca-nss-drv-* + kmod-qca-nss-ecm
+# Why .config alone cannot do this (verified on real builds v8 and v11):
+#   The defaults live in target/linux/qualcommax/Makefile:
+#       DEFAULT_PACKAGES += \
+#           ... kmod-qca-nss-dp kmod-nss-ifb \
+#           kmod-qca-nss-drv kmod-qca-nss-ecm \
+#           ... 19 more drv-* submodules ...
+#   These expand to CONFIG_DEFAULT_<pkg>=y + CONFIG_MODULE_DEFAULT_<pkg>=y,
+#   which outrank a user's "# CONFIG_PACKAGE_x is not set".
+#   Editing ipq60xx/target.mk does NOT help: it only lists
+#   ath11k-firmware-ipq6018 / nss-firmware-ipq60xx / kmod-qca-nss-crypto,
+#   which is exactly why v11 dropped all WiFi yet kept every NSS module.
 #
-# What is removed and what stays:
-#   REMOVED from DEFAULT_PACKAGES: ath11k-firmware-ipq6018,
-#     nss-firmware-ipq60xx, kmod-qca-nss-crypto
-#   KEPT: kmod-qca-nss-dp and kmod-qca-ssdk. These are NOT in DEFAULT_PACKAGES;
-#     they are the on-board ethernet driver (qca-nss-dp.ko, "NSS dataplane
-#     ethernet driver") that manages dp1/dp2/dp3/wan in ipq6018-ess.dtsi.
-#     Removing them makes every LAN and WAN interface disappear.
+#   Independent of the above, CONFIG_PACKAGE_MAC80211_NSS_SUPPORT=y also has
+#   DEPENDS += kmod-qca-nss-drv, so the chain survives even without ath11k.
 #
-# Idempotent; refuses to run if the expected line is not found verbatim.
+# Removed: kmod-qca-nss-drv, all kmod-qca-nss-drv-* submodules,
+#          kmod-qca-nss-ecm, kmod-nss-ifb,
+#          kmod-ath11k, kmod-ath11k-ahb, kmod-ath11k-pci.
+# Kept:    kmod-qca-nss-dp, kmod-qca-ssdk.
+#          qca-nss-dp.ko binds dp1/dp2/dp3/wan in ipq6018-ess.dtsi; remove it
+#          and every LAN/WAN interface disappears. Not an acceleration module.
+#
+# No python/awk dependency on CI: uses only grep + sed + shell. The block is
+# rebuilt wholesale so no dangling line continuations are produced.
 
 set -e
 
-TARGET_MK="target/linux/qualcommax/ipq60xx/target.mk"
+MK="target/linux/qualcommax/Makefile"
+TAB=$(printf '\t')
 
-[ -f "$TARGET_MK" ] || { echo "Error: $TARGET_MK not found (wrong cwd?)" >&2; exit 1; }
+[ -f "$MK" ] || { echo "Error: $MK not found (wrong cwd?)" >&2; exit 1; }
 
-ORIG_LINE='DEFAULT_PACKAGES += ath11k-firmware-ipq6018 nss-firmware-ipq60xx kmod-qca-nss-crypto'
+echo "ax5-drop-nss-defaults: BEFORE"
+sed -n '/^DEFAULT_PACKAGES +=/,/^$/p' "$MK" | sed 's/^/    /'
 
-echo "ax5-drop-nss-defaults: before"
-grep -n 'DEFAULT_PACKAGES' "$TARGET_MK" | sed 's/^/    /'
+grep -q 'kmod-qca-nss-drv' "$MK"       || { echo "Error: kmod-qca-nss-drv absent - refusing" >&2; exit 1; }
+grep -q 'kmod-qca-nss-dp' "$MK"        || { echo "Error: kmod-qca-nss-dp absent - refusing" >&2; exit 1; }
+grep -q '^DEFAULT_PACKAGES += ' "$MK"  || { echo "Error: header absent - refusing" >&2; exit 1; }
 
-if ! grep -qF "$ORIG_LINE" "$TARGET_MK"; then
-    if grep -q '^DEFAULT_PACKAGES *+=' "$TARGET_MK" && ! grep -q 'ath11k-firmware-ipq6018' "$TARGET_MK"; then
-        echo "ax5-drop-nss-defaults: already trimmed, nothing to do"
-        exit 0
-    fi
-    echo "Error: expected DEFAULT_PACKAGES line not found in $TARGET_MK" >&2
-    echo "       Upstream probably changed it; refusing to guess." >&2
-    exit 1
+if grep -q 'AX5-PORT-DRIVER-KEPT' "$MK"; then
+    echo "ax5-drop-nss-defaults: already patched"
+    exit 0
 fi
 
-# Replace with an explicitly empty append plus a comment, so the intent is
-# visible in the tree and a future diff shows what was changed.
-sed -i "s|^${ORIG_LINE}|# AX5: NSS acceleration engine and ath11k dropped on purpose (no WiFi,\n# pure software forwarding). kmod-qca-nss-dp + kmod-qca-ssdk are the\n# ethernet driver and stay enabled via the config, not via DEFAULT_PACKAGES.\nDEFAULT_PACKAGES +=|" "$TARGET_MK"
+# Write the replacement block to a temp file, then splice it in with sed's
+# line-range delete plus an r (read) command. This avoids any regex escaping
+# of tabs/backslashes and needs no python.
+BLOCK=$(mktemp)
+{
+    printf 'DEFAULT_PACKAGES += \\\n'
+    printf '%s# AX5-PORT-DRIVER-KEPT: ethernet driver, never remove\n' "$TAB"
+    printf '%skmod-qca-nss-dp kmod-qca-ssdk \\\n' "$TAB"
+    printf '%s# AX5: NSS acceleration engine and ath11k removed on purpose (no WiFi,\n' "$TAB"
+    printf '%s# pure software forwarding). The kmod-qca-nss-drv-* submodules,\n' "$TAB"
+    printf '%s# kmod-qca-nss-ecm, kmod-nss-ifb and kmod-ath11k{,-ahb,-pci}\n' "$TAB"
+    printf '%s# were dropped here.\n' "$TAB"
+    printf '%sautocore automount cpufreq luci-app-cpufreq e2fsprogs f2fs-tools losetup luci uboot-envtools wpad-openssl \\\n' "$TAB"
+    printf '%skmod-dsa kmod-dsa-qca8k kmod-phy-aquantia kmod-phy-qca83xx \\\n' "$TAB"
+    printf '%skmod-fs-ext4 kmod-fs-f2fs kmod-gpio-button-hotplug kmod-leds-gpio kmod-leds-pwm \\\n' "$TAB"
+    printf '%skmod-usb3 kmod-usb-dwc3 kmod-usb-dwc3-qcom\n' "$TAB"
+} > "$BLOCK"
 
-echo "ax5-drop-nss-defaults: after"
-grep -n -A2 'AX5: NSS acceleration' "$TARGET_MK" | sed 's/^/    /'
+# Find the block bounds: from the DEFAULT_PACKAGES header to the last
+# continuation line (a line ending in backslash).
+START=$(grep -n '^DEFAULT_PACKAGES += ' "$MK" | head -1 | cut -d: -f1)
+LAST=$(grep -n 'kmod-qca-nss-drv-wifi-meshmgr' "$MK" | head -1 | cut -d: -f1)
 
-grep -q 'ath11k-firmware-ipq6018' "$TARGET_MK" && {
-    echo "Error: ath11k-firmware-ipq6018 still present after patch" >&2; exit 1; }
-echo "ax5-drop-nss-defaults: DEFAULT_PACKAGES trimmed OK"
+if [ -z "$START" ] || [ -z "$LAST" ] || [ "$LAST" -lt "$START" ]; then
+    echo "Error: could not determine DEFAULT_PACKAGES block bounds" >&2
+    rm -f "$BLOCK"; exit 1
+fi
+echo "ax5-drop-nss-defaults: block is lines $START..$LAST"
+
+# Delete the old block, then read the new one in at the same position.
+sed -i "${START},${LAST}d" "$MK"
+sed -i "$((START-1))r $BLOCK" "$MK"
+rm -f "$BLOCK"
+
+echo "ax5-drop-nss-defaults: AFTER"
+sed -n '/^DEFAULT_PACKAGES +=/,/^$/p' "$MK" | sed 's/^/    /'
+
+# Verify.
+# Verify against non-comment lines only (the replacement block documents the
+# removed packages in comments, which would otherwise trip these greps).
+NONCOMMENT=$(mktemp)
+grep -vE '^[[:space:]]*#' "$MK" > "$NONCOMMENT"
+grep -qE 'kmod-qca-nss-drv([[:space:]\\]|$)' "$NONCOMMENT" && { rm -f "$NONCOMMENT"; echo "Error: drv* still present" >&2; exit 1; }
+grep -q 'kmod-qca-nss-ecm'  "$NONCOMMENT" && { rm -f "$NONCOMMENT"; echo "Error: ecm still present" >&2; exit 1; }
+grep -q 'kmod-nss-ifb'      "$NONCOMMENT" && { rm -f "$NONCOMMENT"; echo "Error: nss-ifb still present" >&2; exit 1; }
+grep -q 'kmod-ath11k'       "$NONCOMMENT" && { rm -f "$NONCOMMENT"; echo "Error: ath11k still present" >&2; exit 1; }
+rm -f "$NONCOMMENT"
+grep -q 'kmod-qca-nss-dp'   "$MK" || { echo "Error: LOST kmod-qca-nss-dp!" >&2; exit 1; }
+grep -q 'kmod-qca-ssdk'     "$MK" || { echo "Error: LOST kmod-qca-ssdk" >&2; exit 1; }
+
+echo "ax5-drop-nss-defaults: OK - NSS engine + ath11k dropped, port driver kept"
