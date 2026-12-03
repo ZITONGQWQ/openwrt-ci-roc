@@ -229,6 +229,22 @@ else
   echo "WARN: patches/ax5-unlock-cpufreq.sh missing, CPU stays at 1512 MHz" >&2
 fi
 
+# 9) Drop the NSS/ath11k defaults from the ipq60xx target.
+#    Editing .config is not enough: DEFAULT_PACKAGES in target.mk produces
+#    CONFIG_DEFAULT_<pkg>=y, which outranks a user's "is not set". And with
+#    ath11k still present, CONFIG_ATH11K_NSS_SUPPORT=y drags in
+#    MAC80211_NSS_SUPPORT -> kmod-qca-nss-drv -> all 20 drv-* submodules + ecm.
+#    kmod-qca-nss-dp and kmod-qca-ssdk are NOT defaults and stay enabled -
+#    they are the ethernet driver for dp1/dp2/dp3/wan.
+if [ -f "$WORKSPACE/patches/ax5-drop-nss-defaults.sh" ]; then
+  cp "$WORKSPACE/patches/ax5-drop-nss-defaults.sh" ./ax5-drop-nss-defaults.sh
+  chmod +x ./ax5-drop-nss-defaults.sh
+  ./ax5-drop-nss-defaults.sh || {
+    echo "Error: ax5-drop-nss-defaults.sh failed" >&2; exit 1; }
+else
+  echo "WARN: patches/ax5-drop-nss-defaults.sh missing, NSS defaults stay" >&2
+fi
+
 # ===== AX5-TUNE-END =====
 luci_system_js="feeds/luci/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js"
 firmware_version_anchor="_('Firmware Version'), (L.isObject(boardinfo.release) ? boardinfo.release.description + ' / ' : '') + (luciversion || ''),"
