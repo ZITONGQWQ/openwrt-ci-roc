@@ -1,34 +1,43 @@
 #!/bin/sh /etc/rc.common
 # /etc/init.d/sqm-ax5-setup
-# Seed / repair an SQM queue. Shapes the WAN only; LAN iperf3 stays clean.
 #
-# Why the standard cake path and not nss-zk.qos:
-#   nss-zk.qos (from sqm-scripts-nss) was observed on this board hanging in
-#   uninterruptible sleep (D state) inside
-#     tc filter add dev pppoe-wan ... action nssmirred redirect dev ifb@pppoe-wan
-#   while holding the kernel rtnl_lock. Every later ip/tc call then blocks,
-#   kill -9 does nothing, and only a reboot recovers the box. The NSS
-#   acceleration engine is no longer built into this image, so the software
-#   cake path is the correct one anyway.
+# Seeds / repairs the SQM queue and sets the CPU frequency ceiling.
 #
-# UNITS: sqm uci options download/upload are kbit/s, NOT Mbit/s.
-#   Upstream default is download='85000' / upload='10000' (= 85/10 Mbit).
-#   Line here: 400 Mbit down / 40 Mbit up -> 400000 / 40000.
+# ---- SQM ----
+# Script: layer_cake.qos, NOT piece_of_cake.qos.
+#   piece_of_cake.qos hardcodes "besteffort" into both CAKE option strings,
+#   which collapses cake to a single tin and discards any DSCP marks.
+#   layer_cake.qos passes EQDISC_OPTS/ IQDISC_OPTS through to the tc line,
+#   and cake keeps the LAST diffserv keyword, so "diffserv4" placed there
+#   overrides the diffserv3 that defaults.sh supplies.
 #
-# Sizing: cake delivers ~91% of the configured rate on this CPU. Use the
-#   nominal rate, do not add headroom on top.
+#   Resulting tc line (upstream):
+#     tc qdisc add dev ifb4pppoe-wan root bandwidth 400000kbit \
+#        ethernet 0 diffserv3 nat nat dual-dsthost diffserv4
+#   cake uses diffserv4. Marks come from /etc/init.d/dscp-classify.
 #
-# Keep-config reflash: /etc/config/sqm survives an upgrade, so a stale queue
-#   pointing at nss-zk.qos would remain and SQM would fail to start. The
-#   repair branch below detects a script that is no longer installed and
-#   rebuilds the queue with the current defaults.
+# Units: sqm download/upload are kbit/s. Upstream default is
+#   85000 / 10000 (= 85/10 Mbit), so a value of '380' would mean 0.38 Mbit.
+#   Line here is 400 Mbit / 40 Mbit -> 400000 / 40000.
+#
+# ---- CPU frequency ----
+# The DTS patch unlocks the 1608 and 1800 MHz OPPs, but leaving the ceiling
+# there is not the same as running there: AX5 has no fan, and a 7x24 gateway
+# that overheats reboots and drops service. So the OPPs are made available
+# and the default ceiling is set to 1800 MHz here, with a thermal note:
+# if /sys/class/thermal shows sustained >90 C, lower TARGET_MAX to 1512000.
+# Set TARGET_MAX=1512000 for stock behaviour.
 
 START=95
 
-WANT_SCRIPT='piece_of_cake.qos'
+WANT_SCRIPT='layer_cake.qos'
 WANT_QDISC='cake'
 WANT_DL='400000'
 WANT_UL='40000'
+WANT_EQDISC='nat dual-srchost diffserv4'
+WANT_IQDISC='nat dual-dsthost diffserv4'
+WANT_OVERHEAD='8'
+TARGET_MAX='1800000'
 
 seed_queue() {
     local wanif="$1"
@@ -40,10 +49,10 @@ set sqm.@queue[0].upload='$WANT_UL'
 set sqm.@queue[0].qdisc='$WANT_QDISC'
 set sqm.@queue[0].script='$WANT_SCRIPT'
 set sqm.@queue[0].linklayer='ethernet'
-set sqm.@queue[0].overhead='8'
+set sqm.@queue[0].overhead='$WANT_OVERHEAD'
 set sqm.@queue[0].qdisc_advanced='1'
-set sqm.@queue[0].eqdisc_opts='nat dual-srchost'
-set sqm.@queue[0].iqdisc_opts='nat dual-dsthost'
+set sqm.@queue[0].eqdisc_opts='$WANT_EQDISC'
+set sqm.@queue[0].iqdisc_opts='$WANT_IQDISC'
 set sqm.@queue[0].debug_logging='0'
 set sqm.@queue[0].verbosity='5'
 set sqm.@queue[0].interface='$wanif'
@@ -61,8 +70,29 @@ detect_wan() {
     fi
 }
 
+set_cpufreq() {
+    local avail
+    [ -f /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies ] || return 0
+    avail=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies)
+
+    # Only raise the ceiling if the OPP actually exists in this kernel.
+    case " $avail " in
+        *" $TARGET_MAX "*)
+            for p in /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq; do
+                [ -w "$p" ] && echo "$TARGET_MAX" > "$p" 2>/dev/null
+            done
+            logger -t sqm-ax5-setup "cpufreq ceiling set to $TARGET_MAX"
+            ;;
+        *)
+            logger -t sqm-ax5-setup "cpufreq $TARGET_MAX not available, leaving default (available: $avail)"
+            ;;
+    esac
+}
+
 start() {
     local cnt cur wanif
+
+    set_cpufreq
 
     wanif=$(detect_wan)
     cnt=$(uci -q show sqm 2>/dev/null | grep -c "=queue")
@@ -70,8 +100,6 @@ start() {
     if [ "$cnt" -gt 0 ]; then
         cur=$(uci -q get sqm.@queue[0].script)
         if [ -n "$cur" ] && [ ! -f "/usr/lib/sqm/$cur" ]; then
-            # Stale queue: its script is not installed in this image.
-            # This is the keep-config upgrade case (old queue used nss-zk.qos).
             logger -t sqm-ax5-setup "stale script '$cur' not installed, rebuilding queue"
             uci -q delete sqm.@queue[0]
             uci -q commit sqm
@@ -83,7 +111,5 @@ start() {
 
     logger -t sqm-ax5-setup "creating sqm queue on $wanif"
     seed_queue "$wanif"
-    logger -t sqm-ax5-setup "done: $wanif $WANT_DL/$WANT_UL kbit $WANT_QDISC enabled=1"
+    logger -t sqm-ax5-setup "done: $wanif $WANT_DL/$WANT_UL kbit $WANT_QDISC diffserv4 enabled=1"
 }
-
-# No boot() override: rc.common's start is invoked via the rc.d symlink.

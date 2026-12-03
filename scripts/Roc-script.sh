@@ -206,6 +206,29 @@ if [ -f "$WORKSPACE/patches/sqm-ax5-setup" ]; then
 else
   echo "WARN: patches/sqm-ax5-setup missing, skipping SQM seed" >&2
 fi
+# 7) DSCP classification for cake diffserv4.
+#    Writes /etc/nftables.d/10-dscp-classify.nft so fw4 includes it on
+#    every reload (rules added by bare nft add are wiped when fw4 rebuilds).
+if [ -f "$WORKSPACE/patches/dscp-classify" ]; then
+  mkdir -p package/base-files/files/etc/init.d
+  cp "$WORKSPACE/patches/dscp-classify" package/base-files/files/etc/init.d/dscp-classify
+  chmod 0755 package/base-files/files/etc/init.d/dscp-classify
+  grep -Fq "dscp-classify" package/base-files/files/etc/init.d/dscp-classify || {
+    echo "Error: dscp-classify copy failed" >&2; exit 1; }
+else
+  echo "WARN: patches/dscp-classify missing, skipping DSCP rules" >&2
+fi
+
+# 8) Unlock the 1608/1800 MHz CPU OPPs (opp-supported-hw 0x1 -> 0xf).
+if [ -f "$WORKSPACE/patches/ax5-unlock-cpufreq.sh" ]; then
+  cp "$WORKSPACE/patches/ax5-unlock-cpufreq.sh" ./ax5-unlock-cpufreq.sh
+  chmod +x ./ax5-unlock-cpufreq.sh
+  ./ax5-unlock-cpufreq.sh || {
+    echo "Error: ax5-unlock-cpufreq.sh failed" >&2; exit 1; }
+else
+  echo "WARN: patches/ax5-unlock-cpufreq.sh missing, CPU stays at 1512 MHz" >&2
+fi
+
 # ===== AX5-TUNE-END =====
 luci_system_js="feeds/luci/modules/luci-mod-status/htdocs/luci-static/resources/view/status/include/10_system.js"
 firmware_version_anchor="_('Firmware Version'), (L.isObject(boardinfo.release) ? boardinfo.release.description + ' / ' : '') + (luciversion || ''),"

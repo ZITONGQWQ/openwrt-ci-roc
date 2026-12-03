@@ -1,0 +1,106 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/dscp-classify
+#
+# Marks traffic with DSCP so cake's diffserv4 can sort packets into
+# priority tins. Without marks every packet carries DSCP 0 and diffserv4
+# collapses into a single queue.
+#
+# Why a fw4 include and not direct nft commands:
+#   The rules must live inside `table inet fw4`, and firewall4 rebuilds that
+#   entire table on every reload / WAN flap. Rules added by `nft add` at boot
+#   are silently destroyed the first time the firewall reloads.
+#   fw4 natively includes every /etc/nftables.d/*.nft file inside the fw4
+#   table, so a file there survives reloads. This script writes that file.
+#
+# cake diffserv4 tins, highest priority first:
+#   tin 3 Voice       EF(46) / VA / CS6  -- tiny, latency sensitive
+#   tin 2 Video       AF41(34) / AF42 / AF43
+#   tin 1 Best Effort DSCP 0             -- everything unmarked
+#   tin 0 Bulk        CS1(8) / AF11..    -- background transfers
+#
+# Classification is by port and packet size; there is no DPI on this box.
+# The bulk rules use packet length as a cheap proxy for "this is a big
+# download" while leaving interactive packets (ACKs, requests, game input)
+# in best effort.
+
+START=21
+
+NFT_DIR="/etc/nftables.d"
+NFT_FILE="$NFT_DIR/10-dscp-classify.nft"
+
+write_rules() {
+    mkdir -p "$NFT_DIR"
+    cat > "$NFT_FILE" <<'NFTRULES'
+# Installed by /etc/init.d/dscp-classify -- do not edit by hand.
+# Runs inside table inet fw4. Marks are consumed by cake diffserv4.
+
+chain dscp_classify {
+    type filter hook forward priority -5; policy accept;
+
+    # ---- tin 3: Voice / latency critical ---------------------------
+    udp dport 53 dscp set ef
+    tcp dport 53 dscp set ef
+    udp dport 123 dscp set ef
+
+    # Game control / NAT-traversal / voice
+    udp dport 3074 dscp set ef
+    tcp dport 3074 dscp set ef
+    udp dport 3075-3080 dscp set ef
+    udp dport 3478-3480 dscp set ef
+    udp dport 4380 dscp set ef
+    tcp dport 27015-27030 dscp set ef
+    udp dport 27000-27100 dscp set ef
+    udp dport 25565 dscp set ef
+    tcp dport 25565 dscp set ef
+    udp dport 19132-19133 dscp set ef
+
+    # ---- tin 2: Video ---------------------------------------------
+    udp dport 554 dscp set af41
+    tcp dport 554 dscp set af41
+    # RTP range commonly used by IPTV / media relays
+    udp dport 5004-5005 dscp set af41
+
+    # ---- tin 0: Bulk ----------------------------------------------
+    # BitTorrent / P2P
+    tcp dport 6881-6999 dscp set cs1
+    udp dport 6881-6999 dscp set cs1
+
+    # Large-packet bulk heuristic. Full-size segments on 80/443 mean a
+    # sustained transfer; small ones (requests, ACKs) stay best effort.
+    tcp dport 80 meta length gt 1200 dscp set cs1
+    tcp dport 443 meta length gt 1200 dscp set cs1
+
+    # Usenet / FTP bulk
+    tcp dport 119 dscp set cs1
+    tcp dport 563 dscp set cs1
+    tcp dport 21 meta length gt 1200 dscp set cs1
+
+    # Everything else falls through with DSCP 0 = tin 1 best effort.
+}
+NFTRULES
+}
+
+start() {
+    command -v nft >/dev/null 2>&1 || { logger -t dscp-classify "nft not present, skip"; return 0; }
+    [ -d /usr/lib/sqm ] || logger -t dscp-classify "sqm not installed, rules still written for later"
+
+    write_rules
+
+    # Apply without waiting for the next firewall reload. If fw4 is not up
+    # yet, the include takes effect on its first start; not an error.
+    if nft list table inet fw4 >/dev/null 2>&1; then
+        nft -q delete chain inet fw4 dscp_classify 2>/dev/null
+        nft -f "$NFT_FILE" 2>/dev/null \
+            && logger -t dscp-classify "DSCP rules applied to live fw4 table" \
+            || logger -t dscp-classify "apply deferred to next firewall reload"
+    fi
+    logger -t dscp-classify "DSCP marking ready: ef(voice) af41(video) cs1(bulk)"
+}
+
+stop() {
+    nft -q delete chain inet fw4 dscp_classify 2>/dev/null
+    rm -f "$NFT_FILE"
+    logger -t dscp-classify "DSCP marking removed"
+}
+
+restart() { stop; start; }
